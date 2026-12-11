@@ -6,7 +6,7 @@
 
 > **Lab scope:** This is a Python application run locally with **synthetic banking data** and supporting AWS services in **us-east-1**. It is not a deployed production banking application. AWS resources were configured manually using the console and CLI; **Terraform was not used**.
 
-## The real-world problem
+## Use-case scenario
 
 An AI assistant may interpret a customer's request and decide to call a data-retrieval tool. The language model, however, must **not** decide whether the requester is authorized to access a record. An attacker could request another customer's account balance or use prompt injection to claim elevated privileges.
 
