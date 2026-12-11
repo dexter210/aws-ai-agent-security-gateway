@@ -1,0 +1,28 @@
+# Python temporary files
+__pycache__/
+*.pyc
+*.pyo
+
+# Python virtual environments
+.venv/
+venv/
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.aws/
+
+# Terraform temporary files
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+
+# VS Code and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
