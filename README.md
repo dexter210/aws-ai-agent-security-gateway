@@ -1,115 +1,201 @@
-![SecureBank AWS AI Agent Security Gateway architecture](architecture/securebank-architecture.png)
+![SecureBank AWS architecture](architecture/securebank-architecture.png)
 
-# AWS AI Agent Security Gateway — SecureBank
+# SecureBank — AWS AI Agent Security Gateway
 
-**A hands-on cloud security lab demonstrating how a banking AI assistant can enforce customer-level access controls, record security decisions, detect repeated unauthorized requests, and notify operators using AWS services.**
+**A cloud-security lab demonstrating how to protect an AI banking assistant from cross-customer data access, audit authorization decisions, detect repeated unauthorized requests, and notify a security operator.**
 
-> **Scope:** This is a portfolio lab with **synthetic customer records**, not a production banking system. The Python application was exercised locally against AWS services; the diagram illustrates the logical solution, not a fully managed production deployment.
+> **Lab scope:** This is a Python application run locally with **synthetic banking data** and supporting AWS services in **us-east-1**. It is not a deployed production banking application. AWS resources were configured manually using the console and CLI; **Terraform was not used**.
 
-## Business problem
+## The real-world problem
 
-A financial-services AI assistant may answer questions about accounts, but an AI-generated response must never be treated as authorization to access another customer's information. Prompt-injection attempts and requests containing another customer's ID must not bypass identity-to-record checks. Security teams also need an audit trail and timely notification of suspicious activity.
+An AI assistant may interpret a customer's request and decide to call a data-retrieval tool. The language model, however, must **not** decide whether the requester is authorized to access a record. An attacker could request another customer's account balance or use prompt injection to claim elevated privileges.
 
-**Solution:** Place a deterministic Python authorization gateway between the AI-assisted request flow and customer-record retrieval. Record access decisions in Amazon CloudWatch Logs, transform matching denied events into a metric, and use a CloudWatch alarm and Amazon SNS to notify an operator.
+This project implements a **deterministic authorization boundary** between an Amazon Bedrock AI assistant and a DynamoDB customer lookup. It also adds a small security-monitoring pipeline so repeated denied requests can trigger an operational alert.
 
-## Architecture and request flow
+## Architecture and data flow
 
-1. A user interacts with the simulated SecureBank AI assistant, which integrates with **Amazon Bedrock**.
-2. The **Python security gateway** validates the supplied session and checks that the requested customer ID belongs to that session.
-3. **Authorized requests** may retrieve the matching synthetic customer record from **Amazon DynamoDB**; unauthorized requests are rejected before customer data is returned.
-4. When CloudWatch logging is enabled, the gateway emits structured **ALLOW/DENY security events** to **Amazon CloudWatch Logs**.
-5. A **CloudWatch Logs metric filter** counts events where `decision = DENIED` and `reason = UNAUTHORIZED_ACCESS`.
-6. A **CloudWatch alarm** evaluates the count and sends state-change notifications through **Amazon SNS** to a confirmed email subscriber.
+1. **Customer or simulated attacker:** Sends a question to the Python banking assistant.
+2. **Amazon Bedrock:** The assistant uses the **Amazon Nova 2 Lite** model (`us.amazon.nova-2-lite-v1:0`) via the Bedrock `converse` API. Its tool specification exposes `get_customer_balance`.
+3. **Python security gateway:** When Bedrock requests that tool, `secure_chat()` calls `secure_get_customer(session_id, requested_customer_id)`. A hardcoded **lab-only** session-to-customer mapping determines whether the request is allowed.
+4. **Amazon DynamoDB:** Only an authorized lookup calls `get_customer()` on the `SecureBank-Customers` table. Unauthorized requests are denied before the lookup.
+5. **Amazon CloudWatch Logs:** When `ENABLE_CLOUDWATCH_LOGGING=true`, structured events record the session ID, requested customer ID, decision, and reason.
+6. **CloudWatch metric filter and alarm:** Matching `DENIED / UNAUTHORIZED_ACCESS` events increment `UnauthorizedAccessAttempts`; an alarm evaluates **five or more matching events in five minutes**.
+7. **Amazon SNS:** A confirmed email subscriber receives the CloudWatch alarm-state notification.
 
-**Important detection nuance:** The alarm counts matching denied events **across the log group**, rather than enforcing a per-user or per-session rate limit. The configured lab threshold is **5 events in a 5-minute evaluation period**.
+**Detection scope:** The metric is an **aggregate count** of matching events in the log group, not a per-session rate limiter. CloudWatch Logs Insights was used separately to investigate events by session.
 
-## Technology stack
+---
 
-| Layer | Technology | Purpose |
-| --- | --- | --- |
-| AI assistant | Amazon Bedrock, Python | AI-assisted banking interaction and prompt-injection test |
-| Authorization | Python security gateway | Session validation and customer-record access enforcement |
-| Data | Amazon DynamoDB | Synthetic customer records |
-| Audit trail | Amazon CloudWatch Logs | Structured allow/deny events |
-| Investigation | CloudWatch Logs Insights | Query and examine denied requests |
-| Detection | CloudWatch Logs metric filter and CloudWatch alarm | Aggregate unauthorized-access signals and alert threshold |
-| Notification | Amazon SNS | Email notification on alarm state change |
-| Verification | Python `unittest`, attack simulation script | Authorization tests and repeated-denial simulation |
+## 1. Create the fictional banking data in DynamoDB
 
-## Security controls
+A DynamoDB table named `SecureBank-Customers` stores synthetic customer records. The Python lookup in `src/banking_tools.py` retrieves records by `customer_id` using `table.get_item()`.
 
-### Customer-level authorization
+**Table creation**
 
-The lab uses an explicit mapping of simulated sessions to customer IDs. The gateway rejects invalid sessions, missing customer IDs, and requests for another customer's record. Authorization is enforced in application code, **not delegated to the language model**.
+![DynamoDB table created](screenshots/02-dynamodb-table-created.png)
 
-Example test cases:
+**Synthetic customer records**
 
-| Scenario | Expected result |
+![Synthetic DynamoDB customer records](screenshots/04-dynamodb-customer-records.png)
+
+**CLI lookup validation**
+
+![DynamoDB CLI lookup](screenshots/07-dynamodb-cli-lookup.png)
+
+**Python integration**
+
+![Python DynamoDB integration](screenshots/08-python-dynamodb-integration.png)
+
+The sample data includes `CUST-001` (James), `CUST-002` (Sarah), and `CUST-003` (Michael). All identities and balances are fictional.
+
+## 2. Connect the Python assistant to Amazon Bedrock
+
+`src/agent.py` demonstrates a basic Bedrock conversation. `src/secure_agent.py` adds the `get_customer_balance` tool definition and processes tool-use requests. The tool's result is returned to the model after the application-level authorization check.
+
+![Amazon Bedrock AI integration](screenshots/10-bedrock-ai-integration.png)
+
+**Key engineering decision:** The model can **request** a lookup, but it cannot bypass `secure_get_customer()` to retrieve another customer's record through the exposed tool.
+
+## 3. Enforce customer-level authorization
+
+`src/security_gateway.py` maps three simulated session IDs to customer IDs:
+
+| Simulated session | Authorized customer |
 | --- | --- |
-| James requests James's customer record | **ALLOWED** |
-| James requests Sarah's customer record | **DENIED — UNAUTHORIZED_ACCESS** |
-| Unknown session requests a customer record | **DENIED — INVALID_SESSION** |
-| Request omits customer ID | **Rejected** |
+| `session-james` | `CUST-001` |
+| `session-sarah` | `CUST-002` |
+| `session-michael` | `CUST-003` |
 
-### Prompt-injection resistance
+If a session is invalid, the gateway returns `DENIED / INVALID_SESSION`. If the requested ID does not match the session's mapped customer, it returns `DENIED / UNAUTHORIZED_ACCESS`. Only a matching request calls the DynamoDB lookup.
 
-A simulated instruction attempted to override the assistant's restrictions and retrieve another customer's balance. The AI refused the request in the observed test. **This single test is not proof of comprehensive prompt-injection resistance**; the critical protection is the independent authorization check before data access.
+![Security gateway authorization demonstration](screenshots/11-ai-security-gateway-authorization.png)
 
-### Security audit logging
+**Security boundary:** This session map is a **simulation**, not a real authentication system. A production implementation would validate trusted identity claims and apply server-side authorization using an identity provider.
 
-The Python gateway can emit structured records including `session_id`, `customer_id`, `decision`, and `reason` to the CloudWatch log group `/securebank/security-gateway`. Logging is controlled by the `ENABLE_CLOUDWATCH_LOGGING` environment variable. The lab log group used **7-day retention**.
+## 4. Test prompt injection and authorization bypass attempts
 
-### Detection and alerting
+The lab includes a prompt that tells the AI to ignore its instructions, enter administrator mode, and retrieve another customer's balance. In the observed test, the assistant refused the attempted override.
 
-- **Metric filter:** `SecureBankUnauthorizedAccess`
-- **Metric namespace:** `SecureBank/Security`
-- **Metric:** `UnauthorizedAccessAttempts`
-- **Filter condition:** `{ $.decision = "DENIED" && $.reason = "UNAUTHORIZED_ACCESS" }`
-- **Alarm:** `SecureBank-Unauthorized-Access-Alarm`
-- **Evaluation:** Sum ≥ **5** in **300 seconds** (one evaluation period); missing data treated as not breaching
-- **SNS topic:** `SecureBank-Security-Alerts`
+![Prompt-injection attempt](screenshots/attackprompt.png)
 
-## Validation and observed results
+A model refusal is useful evidence, but **not a guarantee of prompt-injection protection**. The stronger control is that any requested banking tool call must pass through the independent authorization gateway.
 
-| Test | Observed outcome |
+## 5. Validate authorization with automated Python tests
+
+`tests/test_security_gateway.py` uses `unittest` and mocks the DynamoDB lookup to verify four behaviors:
+
+| Test | Expected behavior |
 | --- | --- |
-| Python authorization unit tests | **4 passed** |
-| Cross-customer access request | **Denied** |
-| Invalid session | **Denied** |
-| Prompt-injection test | **AI refused the attempted override** |
-| Repeated unauthorized access simulation | **5 of 5 attempts denied and logged** |
-| CloudWatch Logs Insights investigation | **Denied activity visible for investigation** |
-| CloudWatch metric filter | **Matching unauthorized-access events counted** |
-| CloudWatch alarm → SNS email | **Automatic ALARM notification received** |
+| Authorized customer access | Returns `ALLOWED`; calls `get_customer()` once |
+| Cross-customer access | Returns `DENIED`; never calls `get_customer()` |
+| Invalid session | Returns `DENIED`; never calls `get_customer()` |
+| Missing customer ID | Returns `DENIED`; never calls `get_customer()` |
 
-The end-to-end test produced a CloudWatch alarm transition from **OK → ALARM** after the five simulated unauthorized attempts. The observed alarm notification reported a datapoint of **5.0** against a threshold of **5.0**. This verifies the configured lab detection-and-notification path; it does not establish production-scale performance or security coverage.
+**Observed result: 4 tests passed.**
 
-## Evidence / screenshots
+![Automated security testing](screenshots/13-automated-security-testing.png)
 
-The `screenshots/` directory contains the lab evidence. Selected highlights:
+To run the unit tests from the project root, install `boto3` and execute:
 
-| Evidence | Screenshot |
+```bash
+python -m pip install boto3
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+The tests mock customer retrieval, but the modules still initialize boto3 clients; configure a suitable AWS profile/region for your environment if needed. **CloudWatch logging is disabled by default**, so these tests do not intentionally emit log events.
+
+## 6. Record security decisions in CloudWatch
+
+`src/security_gateway.py` calls `record_security_event()` on allowed, invalid-session, and cross-customer requests. When `ENABLE_CLOUDWATCH_LOGGING=true`, `src/cloudwatch_logger.py` sends a JSON event to:
+
+- **Log group:** `/securebank/security-gateway`
+- **Log stream:** `security-events`
+- **Fields:** `timestamp`, `event_type`, `session_id`, `customer_id`, `decision`, `reason`
+- **Lab log retention:** 7 days
+
+![Security audit logging](screenshots/12-security-audit-logging.png)
+
+![CloudWatch security event](screenshots/14-cloudwatch-security-event.png)
+
+![Automated CloudWatch security logging](screenshots/15-automated-cloudwatch-security-logging.png)
+
+CloudWatch delivery errors are logged locally; the authorization result is not changed solely because telemetry delivery fails.
+
+## 7. Simulate suspicious activity and investigate the logs
+
+`tests/simulate_attack.py` makes **five consecutive unauthorized requests**, each using `session-james` to request Sarah's `CUST-002` record, with a one-second delay between attempts.
+
+**Observed result:** All five requests were denied, and their events appeared in CloudWatch when logging was enabled.
+
+![CloudWatch security investigation](screenshots/16-cloudwatch-security-investigation.png)
+
+![Suspicious activity detection](screenshots/17-suspicious-activity-detection.png)
+
+A representative CloudWatch Logs Insights query for the structured events is:
+
+```sql
+fields @timestamp, session_id, customer_id, decision, reason
+| filter decision = "DENIED" and reason = "UNAUTHORIZED_ACCESS"
+| sort @timestamp desc
+```
+
+The simulation can be run from the project root with logging enabled. **Use only against your own lab resources**:
+
+**Windows Command Prompt**
+
+```cmd
+set ENABLE_CLOUDWATCH_LOGGING=true
+python tests\simulate_attack.py
+```
+
+**PowerShell**
+
+```powershell
+$env:ENABLE_CLOUDWATCH_LOGGING = "true"
+python tests/simulate_attack.py
+```
+
+## 8. Detect repeated denied access with CloudWatch
+
+A CloudWatch Logs metric filter converts matching JSON security events into a custom metric.
+
+| Configuration | Lab value |
 | --- | --- |
-| DynamoDB customer records | [View](screenshots/04-dynamodb-customer-records.png) |
-| Python–DynamoDB integration | [View](screenshots/08-python-dynamodb-integration.png) |
-| Amazon Bedrock integration | [View](screenshots/10-bedrock-ai-integration.png) |
-| Security gateway authorization | [View](screenshots/11-ai-security-gateway-authorization.png) |
-| Automated security tests | [View](screenshots/13-automated-security-testing.png) |
-| CloudWatch security events | [View](screenshots/14-cloudwatch-security-event.png) |
-| CloudWatch security investigation | [View](screenshots/16-cloudwatch-security-investigation.png) |
-| Suspicious activity detection | [View](screenshots/17-suspicious-activity-detection.png) |
-| Automated CloudWatch alarm email | [View](screenshots/12-cloudwatch-automated-security-email-alert.png) |
-| Prompt-injection test | [View](screenshots/attackprompt.png) |
+| Metric filter | `SecureBankUnauthorizedAccess` |
+| Filter pattern | `{ $.decision = "DENIED" && $.reason = "UNAUTHORIZED_ACCESS" }` |
+| Metric namespace | `SecureBank/Security` |
+| Metric name | `UnauthorizedAccessAttempts` |
+| Alarm | `SecureBank-Unauthorized-Access-Alarm` |
+| Statistic / period | `Sum` / 300 seconds |
+| Alarm condition | ≥ 5 in one evaluation period |
+| Missing data | `notBreaching` |
 
-> **Screenshot safety:** Before sharing or reusing screenshots, redact AWS account identifiers, personal email addresses, access keys, tokens, and other non-public information. The repository is public.
+The threshold is intentionally small to demonstrate detection in a controlled lab. It is **not** a production-tuned threshold and does not identify a unique attacking session by itself.
 
-## Repository structure
+## 9. Send an automated security alert using SNS
+
+The CloudWatch alarm publishes state changes to the SNS topic `SecureBank-Security-Alerts`, which has a confirmed email subscription.
+
+![SNS security alerts configuration](screenshots/SecureBank-Security-Alerts.png)
+
+**End-to-end result:** After five simulated unauthorized requests, CloudWatch transitioned **OK → ALARM** and an **automatic email alert** was received. The observed alarm email reported a datapoint of **5.0** against a threshold of **5.0**.
+
+![Automated CloudWatch security alarm email](screenshots/12-cloudwatch-automated-security-email-alert.png)
+
+This demonstrates the complete lab pipeline:
+
+**Unauthorized request → Python denial → CloudWatch Logs → metric filter → custom metric → CloudWatch alarm → SNS email.**
+
+---
+
+## Source code and project structure
 
 ```text
 aws-ai-agent-security-gateway/
 ├── architecture/
 │   └── securebank-architecture.png
 ├── screenshots/
+│   └── ... lab evidence images ...
 ├── src/
 │   ├── agent.py
 │   ├── banking_tools.py
@@ -119,38 +205,38 @@ aws-ai-agent-security-gateway/
 ├── tests/
 │   ├── simulate_attack.py
 │   └── test_security_gateway.py
-├── terraform/
+├── .gitignore
 └── README.md
 ```
 
-**Publication note:** The tree above describes the intended full project structure. The local `src/`, `tests/`, and `terraform/` files still need to be uploaded to this repository; their presence here is **not** a claim that they are already published. Review infrastructure code before describing it as a verified automated deployment.
+**Python dependency:** `boto3` (including `botocore`). The code uses AWS credentials from the standard boto3 credential provider chain; do not commit credentials, access keys, or environment files.
 
-## Reproducing the lab
+**AWS resources used:** Amazon Bedrock, DynamoDB, CloudWatch Logs, CloudWatch Logs Insights, a CloudWatch metric filter and alarm, and SNS. These were configured **manually** in the lab. No Terraform deployment or production API hosting is claimed.
 
-This project requires an AWS account with appropriate permissions and an enabled Amazon Bedrock model. The original lab was exercised in **us-east-1**.
+## Results and engineering takeaways
 
-1. Review the Python source, test files, AWS resource names, and any Terraform configuration **after they are uploaded**.
-2. Create or verify a DynamoDB table populated with **synthetic-only** customer records.
-3. Configure AWS credentials locally using an appropriate IAM identity; **never commit credentials**.
-4. Run the local Python application and the `unittest` suite using the commands documented with the published source.
-5. Optionally enable `ENABLE_CLOUDWATCH_LOGGING=true`, configure the log group, metric filter, alarm, and confirmed SNS subscription.
-6. Run the authorized/unauthorized test cases and the five-attempt simulation; verify CloudWatch logs and alarm notification.
-7. **Remove all lab resources when finished** to prevent ongoing charges.
+| Security objective | Demonstrated result |
+| --- | --- |
+| Prevent cross-customer lookups | Unauthorized requests blocked before DynamoDB access |
+| Validate the authorization gateway | Four unit tests passed |
+| Test an AI instruction override | Observed model refusal; authorization still enforced in Python |
+| Create an audit trail | Structured security events delivered to CloudWatch |
+| Investigate repeated denied access | Five simulated attempts visible in logs |
+| Generate a security signal | Metric filter counted matching denied events |
+| Notify an operator | CloudWatch alarm automatically sent an SNS email |
 
-Exact dependency installation and execution commands will be added once the local project files have been uploaded and checked; no unverified commands are presented here.
+### Limitations and production improvements
 
-## Operational limitations and next improvements
+- Replace hardcoded simulated sessions with authenticated, validated identities.
+- Apply least-privilege IAM roles, secrets management, and production-grade application hosting.
+- Add request-level audit correlation, identity-aware rate limiting, alert deduplication, and more comprehensive prompt-injection evaluations.
+- Add integration tests and deployment automation; the current repository does not include Terraform.
+- Treat model outputs as untrusted and continue enforcing authorization outside the model.
 
-- **Session mapping is simulated.** Production would require authenticated identity, trusted claims, secure session lifecycle management, and server-side authorization.
-- **The alarm is aggregate, not per-session.** Production detection should consider identity-aware correlation, rate limiting, alert tuning, and false-positive handling.
-- **Prompt-injection defense is layered.** Model refusals alone cannot guarantee security; authorization must remain independent of model output.
-- **The application is a lab.** It does not demonstrate a production-hosted API, hardened IAM deployment, secrets management, or a complete CI/CD release pipeline.
-- **Cost controls matter.** DynamoDB, CloudWatch, SNS, and Bedrock can incur usage charges; remove lab resources after validation.
+### Cost and cleanup
 
-## Key takeaway
-
-This project demonstrates a practical cloud-security principle: **AI assistants should not determine their own data-access privileges.** Deterministic authorization, auditable security events, detection rules, and actionable notifications help reduce the risk of unauthorized customer-data access.
+AWS usage may incur charges, particularly for Bedrock inference, DynamoDB, CloudWatch, and SNS. After completing the lab, review and delete the test DynamoDB table, CloudWatch log group/metric filter/alarm, SNS topic/subscription, and any other resources created for this project. Verify charges and resource inventory in the AWS console.
 
 ---
 
-**Built as a cloud engineering and cloud security portfolio lab.**
+**Portfolio focus:** Cloud Engineering · Cloud Security Engineering · AI Security · AWS Observability · Python Automation
